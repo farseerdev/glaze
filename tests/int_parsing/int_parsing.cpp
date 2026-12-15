@@ -109,8 +109,9 @@ bool validate_digit_triples_table()
    return true;
 }
 
-// One conversion checked against std::to_chars, with guard bytes around the output. to_chars_40kb may write one
-// byte past the end of the text, never more bytes than the longest value of the type needs, and nothing in front.
+// One conversion checked against std::to_chars, with guard bytes around the output. to_chars_40kb may write past
+// the end of the text (the vector conversions always store sixteen bytes), but never more bytes than the longest
+// value of the type needs, and nothing in front.
 template <class T>
 bool to_chars_40kb_matches(T val)
 {
@@ -129,7 +130,7 @@ bool to_chars_40kb_matches(T val)
    for (size_t i = 0; i < guard; ++i) {
       ok = ok && glz_buf[i] == '#';
    }
-   for (size_t i = guard + (std::min)(length + 1, (std::max)(longest, size_t(2))); i < sizeof(glz_buf); ++i) {
+   for (size_t i = guard + longest; i < sizeof(glz_buf); ++i) {
       ok = ok && glz_buf[i] == '#';
    }
    if (!ok) {
@@ -188,6 +189,49 @@ bool validate_to_chars_40kb_leading_groups()
             if constexpr (std::is_signed_v<T>) {
                if (!to_chars_40kb_matches(T(-int64_t(base + rest)))) return false;
             }
+         }
+      }
+   }
+   return true;
+}
+
+// The conversions of sixteen digits at once split a value into groups of eight, four and two digits and then into
+// digits, every time with a rounded reciprocal. The test gives each group of four digits the values where those
+// quotients change, in every position, with every value of the digits above the last sixteen.
+bool validate_to_chars_40kb_digit_groups()
+{
+   constexpr uint64_t groups[] = {0,    1,    9,    10,   11,   99,   100,  101,  999,
+                                  1000, 1001, 4999, 5000, 9899, 9900, 9990, 9998, 9999};
+   for (const uint64_t head : {0, 1, 9, 10, 99, 100, 999, 1000, 1844}) {
+      for (const uint64_t a : groups) {
+         for (const uint64_t b : groups) {
+            for (const uint64_t c : groups) {
+               for (const uint64_t d : groups) {
+                  const uint64_t sixteen = ((a * 10000 + b) * 10000 + c) * 10000 + d;
+                  if (head == 1844 && sixteen > 6744073709551615) continue;
+                  const uint64_t value = head * 10000000000000000 + sixteen;
+                  if (!to_chars_40kb_matches(value)) return false;
+                  if (value <= uint64_t((std::numeric_limits<int64_t>::max)())) {
+                     if (!to_chars_40kb_matches(-int64_t(value))) return false;
+                  }
+               }
+            }
+         }
+      }
+   }
+   return true;
+}
+
+// The number of digits of an 11 to 16 digit value comes from a table indexed by its number of leading zero bits,
+// so the neighbours of every power of two are checked like those of the powers of ten.
+bool validate_to_chars_40kb_bit_lengths()
+{
+   for (int bit = 2; bit < 64; ++bit) {
+      for (int64_t delta = -2; delta <= 2; ++delta) {
+         const uint64_t value = (uint64_t(1) << bit) + uint64_t(delta);
+         if (!to_chars_40kb_matches(value)) return false;
+         if (value <= uint64_t((std::numeric_limits<int64_t>::max)())) {
+            if (!to_chars_40kb_matches(int64_t(value)) || !to_chars_40kb_matches(-int64_t(value))) return false;
          }
       }
    }
@@ -567,6 +611,8 @@ suite to_chars_validation = [] {
    "to_chars_40kb uint32_t all lengths"_test = [] { expect(validate_to_chars_40kb_all_lengths<uint32_t>()); };
    "to_chars_40kb int64_t all lengths"_test = [] { expect(validate_to_chars_40kb_all_lengths<int64_t>()); };
    "to_chars_40kb uint64_t all lengths"_test = [] { expect(validate_to_chars_40kb_all_lengths<uint64_t>()); };
+   "to_chars_40kb digit groups"_test = [] { expect(validate_to_chars_40kb_digit_groups()); };
+   "to_chars_40kb bit lengths"_test = [] { expect(validate_to_chars_40kb_bit_lengths()); };
 };
 
 // We test parsing an array so that early termination triggers errors
