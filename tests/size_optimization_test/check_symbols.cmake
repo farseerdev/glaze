@@ -2,7 +2,7 @@
 #
 # Invoked as: cmake -DNM=<nm> -DBIN=<binary> -P check_symbols.cmake
 #
-# The 40 KB integer table is the headline guarantee: `digit_quads` is an inline constexpr
+# The 4 KB integer table is the headline guarantee: `digit_triples` is an inline constexpr
 # array that is only ODR-used by glz::to_chars_40kb, which is only reached on the normal
 # optimization path. If the build-wide default is `size` and no internal site leaks a
 # normal-mode number conversion, the symbol must be absent.
@@ -24,11 +24,11 @@ if(NOT nm_rc EQUAL 0)
   return()
 endif()
 
-set(forbidden "digit_quads")
+set(forbidden "digit_triples")
 string(FIND "${symbols}" "${forbidden}" found_pos)
 if(NOT found_pos EQUAL -1)
   message(FATAL_ERROR
-    "Size-optimized binary linked the 40 KB integer table: found symbol containing "
+    "Size-optimized binary linked the 4 KB integer table: found symbol containing "
     "'${forbidden}' in ${BIN}. A default-options call site is using the normal-mode "
     "large tables. Route number formatting through is_size_optimized(Opts).")
 endif()

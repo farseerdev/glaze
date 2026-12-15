@@ -99,7 +99,7 @@ int main()
       }
    }
 
-   // Exercise the error-formatting path (previously pulled in the 40 KB integer table).
+   // Exercise the error-formatting path (previously pulled in the integer table of the normal level).
    {
       int value{};
       const std::string_view bad = "not-a-number";

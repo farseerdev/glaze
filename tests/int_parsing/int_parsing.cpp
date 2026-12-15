@@ -1,4 +1,6 @@
+#include <array>
 #include <charconv>
+#include <cstring>
 #include <deque>
 #include <iostream>
 #include <map>
@@ -92,6 +94,123 @@ bool validate_to_chars_40kb_samples()
    return true;
 }
 
+// The table that to_chars_40kb copies its three-digit groups from, checked for every entry against digits produced
+// with plain division and modulo.
+bool validate_digit_triples_table()
+{
+   const auto& table = glz::itoa_40kb_impl::digit_triples;
+   for (uint32_t i = 0; i < 1000; ++i) {
+      const char expected[3] = {char('0' + i / 100), char('0' + (i / 10) % 10), char('0' + i % 10)};
+      if (std::memcmp(table.data() + i * 4, expected, 3) != 0) {
+         std::cerr << "digit_triples mismatch for value " << i << "\n";
+         return false;
+      }
+   }
+   return true;
+}
+
+// One conversion checked against std::to_chars, with guard bytes around the output. to_chars_40kb may write one
+// byte past the end of the text, never more bytes than the longest value of the type needs, and nothing in front.
+template <class T>
+bool to_chars_40kb_matches(T val)
+{
+   constexpr size_t guard = 8;
+   constexpr size_t longest = size_t(std::numeric_limits<T>::digits10) + 1 + (std::is_signed_v<T> ? 1 : 0);
+   char glz_buf[guard + 32];
+   char std_buf[32];
+   std::memset(glz_buf, '#', sizeof(glz_buf));
+
+   const auto glz_end = glz::to_chars_40kb(glz_buf + guard, val);
+   const auto [std_end, ec] = std::to_chars(std_buf, std_buf + 32, val);
+   if (ec != std::errc()) return false;
+   const size_t length = size_t(std_end - std_buf);
+
+   bool ok = size_t(glz_end - (glz_buf + guard)) == length && std::memcmp(glz_buf + guard, std_buf, length) == 0;
+   for (size_t i = 0; i < guard; ++i) {
+      ok = ok && glz_buf[i] == '#';
+   }
+   for (size_t i = guard + (std::min)(length + 1, (std::max)(longest, size_t(2))); i < sizeof(glz_buf); ++i) {
+      ok = ok && glz_buf[i] == '#';
+   }
+   if (!ok) {
+      std::cerr << "Mismatch for value " << val << "\n";
+   }
+   return ok;
+}
+
+// Checks to_chars_40kb against std::to_chars around every digit-count boundary (powers of ten and their neighbours,
+// with both signs for signed types) and for every value of the small range, where the one- to four-digit paths live
+template <class T>
+   requires(sizeof(T) >= 4)
+bool validate_to_chars_40kb_boundaries()
+{
+   constexpr auto max_value = (std::numeric_limits<T>::max)();
+
+   for (uint64_t power = 1;; power *= 10) {
+      for (int64_t delta = -2; delta <= 2; ++delta) {
+         if (power == 1 && delta < 0) continue;
+         const uint64_t magnitude = power + uint64_t(delta);
+         if (magnitude > uint64_t(max_value)) continue;
+         if (!to_chars_40kb_matches(T(magnitude))) return false;
+         if constexpr (std::is_signed_v<T>) {
+            if (!to_chars_40kb_matches(T(-int64_t(magnitude)))) return false;
+         }
+      }
+      if (power > uint64_t(max_value) / 10) break;
+   }
+
+   for (uint32_t i = 0; i < (1u << 20); ++i) {
+      if (!to_chars_40kb_matches(T(i))) return false;
+      if constexpr (std::is_signed_v<T>) {
+         if (!to_chars_40kb_matches(T(-int64_t(i)))) return false;
+      }
+   }
+   return to_chars_40kb_matches(max_value) && to_chars_40kb_matches(std::numeric_limits<T>::lowest());
+}
+
+// to_chars_40kb reads the leading digits and the digits after them from one product with a rounded reciprocal of
+// a power of ten. The rounding matters most when the digits after the leading group are all zeros (one too few
+// would borrow from the leading group) or all nines (one too many would carry into it), so every leading group is
+// checked with the smallest and the largest remainders, for every split point.
+template <class T>
+   requires(sizeof(T) >= 4)
+bool validate_to_chars_40kb_leading_groups()
+{
+   constexpr uint64_t max_value = uint64_t((std::numeric_limits<T>::max)());
+   uint64_t power = 1;
+   for (int digits = 0; digits <= 18; ++digits, power *= 10) {
+      for (uint64_t head = 1; head <= 18446; ++head) {
+         if (head > max_value / power) break;
+         const uint64_t base = head * power;
+         for (const uint64_t rest : {uint64_t(0), uint64_t(1), power / 3, power / 2, power - 2, power - 1}) {
+            if (rest >= power || rest > max_value - base) continue;
+            if (!to_chars_40kb_matches(T(base + rest))) return false;
+            if constexpr (std::is_signed_v<T>) {
+               if (!to_chars_40kb_matches(T(-int64_t(base + rest)))) return false;
+            }
+         }
+      }
+   }
+   return true;
+}
+
+// Random values with every digit count equally likely (uniformly random bits are almost all of the longest counts)
+template <class T>
+   requires(sizeof(T) >= 4)
+bool validate_to_chars_40kb_all_lengths()
+{
+   std::mt19937_64 rng(7);
+   for (size_t i = 0; i < 2000000; ++i) {
+      const uint64_t bits = rng();
+      const uint64_t value = bits >> (rng() % 64);
+      if (!to_chars_40kb_matches(T(value))) return false;
+      if constexpr (std::is_signed_v<T>) {
+         if (!to_chars_40kb_matches(T(0 - value))) return false;
+      }
+   }
+   return true;
+}
+
 // Test helper that tests both normal mode (to_chars_40kb) and size mode (to_chars)
 template <class T, class Opts = glz::opts>
 bool test_samples_with_opts()
@@ -153,7 +272,7 @@ bool test_samples_with_opts()
 template <class T>
 bool test_samples()
 {
-   // Test both normal mode (to_chars_40kb - 40KB tables) and size mode (to_chars - 400B tables)
+   // Test both normal mode (to_chars_40kb - 4KB table) and size mode (to_chars - 400B tables)
    return test_samples_with_opts<T, glz::opts>() && test_samples_with_opts<T, glz::opts_size>();
 }
 
@@ -435,6 +554,19 @@ suite to_chars_validation = [] {
    "to_chars_40kb uint32_t samples"_test = [] { expect(validate_to_chars_40kb_samples<uint32_t>()); };
    "to_chars_40kb int64_t samples"_test = [] { expect(validate_to_chars_40kb_samples<int64_t>()); };
    "to_chars_40kb uint64_t samples"_test = [] { expect(validate_to_chars_40kb_samples<uint64_t>()); };
+   "to_chars_40kb digit_triples table"_test = [] { expect(validate_digit_triples_table()); };
+   "to_chars_40kb int32_t boundaries"_test = [] { expect(validate_to_chars_40kb_boundaries<int32_t>()); };
+   "to_chars_40kb uint32_t boundaries"_test = [] { expect(validate_to_chars_40kb_boundaries<uint32_t>()); };
+   "to_chars_40kb int64_t boundaries"_test = [] { expect(validate_to_chars_40kb_boundaries<int64_t>()); };
+   "to_chars_40kb uint64_t boundaries"_test = [] { expect(validate_to_chars_40kb_boundaries<uint64_t>()); };
+   "to_chars_40kb int32_t leading groups"_test = [] { expect(validate_to_chars_40kb_leading_groups<int32_t>()); };
+   "to_chars_40kb uint32_t leading groups"_test = [] { expect(validate_to_chars_40kb_leading_groups<uint32_t>()); };
+   "to_chars_40kb int64_t leading groups"_test = [] { expect(validate_to_chars_40kb_leading_groups<int64_t>()); };
+   "to_chars_40kb uint64_t leading groups"_test = [] { expect(validate_to_chars_40kb_leading_groups<uint64_t>()); };
+   "to_chars_40kb int32_t all lengths"_test = [] { expect(validate_to_chars_40kb_all_lengths<int32_t>()); };
+   "to_chars_40kb uint32_t all lengths"_test = [] { expect(validate_to_chars_40kb_all_lengths<uint32_t>()); };
+   "to_chars_40kb int64_t all lengths"_test = [] { expect(validate_to_chars_40kb_all_lengths<int64_t>()); };
+   "to_chars_40kb uint64_t all lengths"_test = [] { expect(validate_to_chars_40kb_all_lengths<uint64_t>()); };
 };
 
 // We test parsing an array so that early termination triggers errors

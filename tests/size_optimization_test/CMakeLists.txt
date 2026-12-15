@@ -13,7 +13,7 @@ target_link_libraries(size_optimization_size_default PRIVATE glz_test_common)
 target_compile_definitions(size_optimization_size_default PRIVATE GLZ_DEFAULT_OPTIMIZATION_SIZE)
 add_test(NAME size_optimization_size_default COMMAND size_optimization_size_default)
 
-# Symbol-absence guarantee: a pure size-default binary must not link the 40 KB integer table.
+# Symbol-absence guarantee: a pure size-default binary must not link the 4 KB integer table.
 # This needs a symbol reader, so it is gated to non-MSVC toolchains and skips gracefully when
 # no nm-like tool is available. The target forces -Os + section GC so the guarantee is checked
 # under embedded-like conditions regardless of CMAKE_BUILD_TYPE, and it links only glaze::glaze

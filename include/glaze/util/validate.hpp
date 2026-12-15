@@ -108,7 +108,7 @@ namespace glz
 
          // Diagnostic numbers (index/line/column) are always formatted with size-optimized
          // integer conversion: error formatting is never a throughput path, and this keeps
-         // glz::format_error from pulling in the 40 KB integer table regardless of the
+         // glz::format_error from pulling in the 4 KB integer table regardless of the
          // optimization level used elsewhere in the program.
          if (info.context.empty()) {
             dump("index ", b, ix);
