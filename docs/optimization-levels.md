@@ -16,7 +16,7 @@ auto json = glz::write<glz::opts_size{}>(obj);
 
 | Level | Preset | Integer Serialization | Float Serialization | Key Lookup |
 |-------|--------|----------------------|---------------------|------------|
-| `normal` | (default) | `to_chars_40kb` (40KB tables) | zmij (~17KB pow-10 tables) | Hash tables |
+| `normal` | (default) | `to_chars_40kb` (4KB table) | zmij (~17KB pow-10 tables) | Hash tables |
 | `size` | `opts_size` | `to_chars` (400B tables) | zmij `OptSize=true` (recomputed, ~1.4KB) | Linear search |
 
 ## Optimization Level Details
@@ -33,7 +33,7 @@ glz::write<glz::opts{}>(obj, buffer);
 
 **Characteristics:**
 
-- Uses 40KB digit lookup tables for fast integer-to-string conversion
+- Uses a 4KB digit lookup table for fast integer-to-string conversion (three digits per step)
 - Uses zmij with ~17KB pow-10 lookup tables for float-to-string
 - Uses compile-time generated hash tables for O(1) key lookup
 - Best throughput for high-volume JSON processing
@@ -56,7 +56,7 @@ glz::read<glz::opts_size{}>(obj, buffer);
 
 **Approximate Binary Size Savings:**
 
-- ~39KB from using smaller integer lookup tables (400B vs 40KB)
+- ~3.6KB from using smaller integer lookup tables (400B vs 4KB)
 - ~15.8KB from dropping zmij's pow-10 tables (`OptSize=true`)
 - Variable savings from hash table elimination
 
@@ -83,7 +83,7 @@ Without CMake, define the macro directly before including Glaze (it must be defi
 Key properties:
 
 - **Per-call options still win.** An explicit `optimization_level::normal` keeps the fast tables even in a size-default build, so you can opt specific hot paths back into speed. Because the only way back to the large tables is an explicit, greppable `normal`, accidental inclusion is eliminated.
-- **The guarantee is verifiable.** With the size default and no explicit `normal`, nothing ODR-uses `glz::to_chars_40kb`, so the 40 KB `digit_quads` table is never emitted, even without `-Wl,--gc-sections`. You can confirm with `nm -C <binary> | grep digit_quads` (expect no output).
+- **The guarantee is verifiable.** With the size default and no explicit `normal`, nothing ODR-uses `glz::to_chars_40kb`, so the 4 KB `digit_triples` table is never emitted, even without `-Wl,--gc-sections`. You can confirm with `nm -C <binary> | grep digit_quads` (expect no output).
 - **Advanced override.** Define `GLZ_DEFAULT_OPTIMIZATION_LEVEL` directly to any `glz::optimization_level` value if you need finer control than the boolean.
 
 ## Custom Options Struct

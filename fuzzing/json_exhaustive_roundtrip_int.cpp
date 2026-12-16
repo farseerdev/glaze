@@ -24,7 +24,7 @@ void test()
       S s;
       std::memcpy(&s.value, &loopvar, sizeof(T));
 
-      // Test normal mode (to_chars_40kb - 40KB tables)
+      // Test normal mode (to_chars_40kb - 4KB table)
       outbuf.clear();
       const auto writeec = glz::write_json(s, outbuf);
 

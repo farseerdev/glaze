@@ -5,7 +5,7 @@
 
 // Default integer to ascii conversion
 // Uses 400 bytes of lookup tables (char_table + digit_pairs)
-// For maximum speed with 40KB tables, use itoa_40kb.hpp instead
+// For maximum speed with a 4KB table, use itoa_40kb.hpp instead
 
 #include <array>
 #include <bit>
@@ -183,7 +183,7 @@ namespace glz
 
    // ==================== Public API ====================
    // Default integer to chars (uses 400 bytes of tables)
-   // For maximum speed with 40KB tables, use to_chars_40kb from itoa_40kb.hpp
+   // For maximum speed with a 4KB table, use to_chars_40kb from itoa_40kb.hpp
 
    template <class T>
       requires std::same_as<std::remove_cvref_t<T>, uint32_t>
@@ -250,7 +250,7 @@ namespace glz
 
    // ==================== Small integer types ====================
    // Optimized for 8-bit and 16-bit integers with compact code paths
-   // The 40KB digit_quads table doesn't help for these small ranges
+   // The 4KB digit_triples table doesn't help for these small ranges
 
    // uint8_t: 0-255 (1-3 digits)
    template <class T>

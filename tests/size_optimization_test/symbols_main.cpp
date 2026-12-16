@@ -6,7 +6,7 @@
 // This translation unit is compiled with GLZ_DEFAULT_OPTIMIZATION_SIZE (plus -Os and
 // section garbage collection) and links only glaze::glaze. It exercises the integer and
 // float write paths and the error-formatting path entirely on default options. Because the
-// build-wide default is `size`, nothing here ODR-uses the 40 KB integer `digit_quads` table.
+// build-wide default is `size`, nothing here ODR-uses the 4 KB integer `digit_triples` table.
 // check_symbols.cmake then asserts (via nm) that the table symbol is absent from the binary,
 // so any future internal call site that hardcodes the normal-mode large tables on a default
 // path fails CI instead of silently re-bloating embedded builds.
@@ -28,7 +28,7 @@ int main(int argc, char**)
    std::string float_out{};
    (void)glz::write_json(static_cast<double>(argc) + 0.5, float_out);
 
-   // Error path that previously pulled in the 40 KB integer table via format_error.
+   // Error path that previously pulled in the integer table of the normal level via format_error.
    std::string err{};
    int value{};
    const std::string_view bad = "not-a-number";

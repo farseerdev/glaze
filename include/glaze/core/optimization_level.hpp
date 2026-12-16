@@ -32,7 +32,7 @@ namespace glz
       //   - Key matching: linear_search=true by default (no hash tables)
       //
       // Binary size savings (approximate):
-      //   - ~39KB from using smaller integer tables (400B vs 40KB)
+      //   - ~3.6KB from using smaller integer tables (400B vs 4KB)
       //   - ~15.8KB from dropping zmij's pow-10 tables (OptSize=true)
       //   - Variable savings from hash table elimination
       //
@@ -44,7 +44,7 @@ namespace glz
       // Priority: Maximum performance (default)
       //
       // Current behavior:
-      //   - Integer serialization: glz::to_chars_40kb (40KB digit_quads table)
+      //   - Integer serialization: glz::to_chars_40kb (4KB digit_triples table)
       //   - Float serialization: glz::to_chars<T, OptSize=false> (zmij w/ full
       //     ~17KB pow-10 tables for peak throughput)
       //   - Key matching: hash-based lookup
@@ -64,7 +64,7 @@ namespace glz
    //
    // Define `GLZ_DEFAULT_OPTIMIZATION_SIZE` (most easily via the
    // `glaze_DEFAULT_OPTIMIZATION_SIZE` CMake option) to make `size` the build-wide
-   // default. Every call site that does not specify a level then drops the 40 KB
+   // default. Every call site that does not specify a level then drops the 4 KB
    // integer table, the ~16 KB float pow-10 tables, and per-struct hash tables,
    // without having to remember to pass `glz::opts_size{}` everywhere. A single
    // forgotten `glz::write(obj, buf)` can no longer silently relink the large tables.

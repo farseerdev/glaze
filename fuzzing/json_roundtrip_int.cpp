@@ -25,7 +25,7 @@ void test(const uint8_t* Data, size_t Size)
       return;
    }
 
-   // Test normal mode (to_chars_40kb - 40KB tables)
+   // Test normal mode (to_chars_40kb - 4KB table)
    {
       auto str = glz::write_json(s).value_or(std::string{});
       [[maybe_unused]] auto restored = glz::read_json<S>(str);

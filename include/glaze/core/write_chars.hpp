@@ -338,7 +338,7 @@ namespace glz
          }
          else if constexpr (is_any_of<V, int8_t, uint8_t, int16_t, uint16_t>) {
             // Small integers: always use to_chars (400B tables)
-            // The 40KB digit_quads table doesn't help for these small ranges
+            // The 4KB digit_triples table doesn't help for these small ranges
             const auto start = reinterpret_cast<char*>(&b[ix]);
             const auto end = glz::to_chars(start, value);
             ix += size_t(end - start);
@@ -351,7 +351,7 @@ namespace glz
                ix += size_t(end - start);
             }
             else {
-               // Normal mode: use to_chars_40kb (40KB digit_quads table)
+               // Normal mode: use to_chars_40kb (4KB digit_triples table)
                const auto end = glz::to_chars_40kb(start, value);
                ix += size_t(end - start);
             }
