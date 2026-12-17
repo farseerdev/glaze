@@ -1,9 +1,14 @@
 #include <charconv>
 #include <deque>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <random>
+#include <string>
+#include <string_view>
+#include <type_traits>
 #include <unordered_map>
+#include <vector>
 
 #include "glaze/glaze.hpp"
 #include "glaze/util/itoa.hpp"
@@ -561,6 +566,9 @@ suite u8_test = [] {
       expect(not glz::read_json(value, "[-32767, -32768]"));
       expect(value == std::array<V, 2>{-32767, -32768});
 
+      expect(not glz::read_json(value, "[-1e2, -3e4]"));
+      expect(value == std::array<V, 2>{-100, -30000});
+
       expect(not glz::read_json(value, "[1e3, 1e3]"));
       expect(value == std::array<V, 2>{1000, 1000});
 
@@ -632,6 +640,9 @@ suite u8_test = [] {
 
       expect(not glz::read_json(value, "[-2147483647, -2147483648]"));
       expect(value == std::array<V, 2>{-2147483647, -2147483648});
+
+      expect(not glz::read_json(value, "[-1e2, -21e8]"));
+      expect(value == std::array<V, 2>{-100, -2100000000});
 
       expect(not glz::read_json(value, "[1e7, 12e7]"));
       expect(value == std::array<V, 2>{10000000, 120000000});
@@ -726,6 +737,20 @@ suite u8_test = [] {
       expect(not glz::read_json(value, "[-5594732989048119398, -5594732989048119398]"));
       expect(value == std::array<V, 2>{-5594732989048119398, -5594732989048119398});
 
+      // The existing negative-with-exponent case above is -9223372036854775808e0, which passes
+      // even when the exponent scales the two's-complement bit pattern instead of the magnitude:
+      // INT64_MIN is the one negative value whose bit pattern equals its own magnitude, and e0
+      // makes the multiply an identity. Every other negative value exercises the scaling.
+      expect(not glz::read_json(value, "[-1e2, -1e18]"));
+      expect(value == std::array<V, 2>{-100, -1000000000000000000});
+
+      expect(not glz::read_json(value, "[-9e18, -9223372036854775807e0]"));
+      expect(value == std::array<V, 2>{-9000000000000000000, -9223372036854775807});
+
+      // Out of range once scaled, including from INT64_MIN, whose magnitude is already the limit.
+      expect(glz::read_json(value, "[-9223372036854775808e1]"));
+      expect(glz::read_json(value, "[-1e19]"));
+
       expect(not glz::read<glz::opts{.minified = true}>(value, "[337184269,337184283]"));
       expect(not glz::read<glz::opts{.minified = true}>(value, "[-5637358391044507426,-4563386007050245647]"));
 
@@ -752,6 +777,289 @@ suite u8_test = [] {
    "i64 single char performance"_test = [] { expect(test_single_char_performance<int64_t>()); };
 
    "i64 array minified"_test = [] { test_struct_with_array_minified<int64_t>(); };
+};
+
+// An out-of-range integer must be rejected, never wrapped into an accepted value. Reading through a
+// vector forces the whole number to be consumed, since a top-level read ignores trailing content.
+template <class T>
+[[nodiscard]] bool rejects(const std::string& number)
+{
+   std::vector<T> v{};
+   return bool(glz::read_json(v, "[" + number + "]"));
+}
+
+template <class T>
+[[nodiscard]] bool reads_as(const std::string& number, T expected)
+{
+   std::vector<T> v{};
+   return !glz::read_json(v, "[" + number + "]") && v.size() == 1 && v[0] == expected;
+}
+
+suite overflow_rejection = [] {
+   // The unsigned guard used to multiply first and compare the already-wrapped value against
+   // max/10 - 10, so it only caught wraps that landed below that threshold. "300" wrapped to 44 for
+   // uint8_t and was accepted; so were 699 of the 744 out-of-range values below.
+   "unsigned plain integer overflow exhaustive"_test = [] {
+      size_t accepted = 0;
+      for (int i = 256; i <= 999; ++i) {
+         if (!rejects<uint8_t>(std::to_string(i))) ++accepted;
+      }
+      expect(accepted == 0) << accepted << " out-of-range uint8_t values were accepted";
+
+      for (long i = 65536; i <= 66600; ++i) {
+         if (!rejects<uint16_t>(std::to_string(i))) {
+            expect(false) << "uint16_t accepted " << i;
+            break;
+         }
+      }
+      // Every width, just past the limit and at a value that previously wrapped into range.
+      expect(rejects<uint8_t>("271") && rejects<uint8_t>("300") && rejects<uint8_t>("999"));
+      expect(rejects<uint16_t>("72079") && rejects<uint16_t>("75495"));
+      expect(rejects<uint32_t>("4294967296") && rejects<uint32_t>("5000000000"));
+      expect(rejects<uint64_t>("18446744073709551616") && rejects<uint64_t>("99999999999999999999"));
+
+      // The limit itself and the value below it still read correctly.
+      expect(reads_as<uint8_t>("255", 255) && reads_as<uint8_t>("254", 254));
+      expect(reads_as<uint16_t>("65535", 65535));
+      expect(reads_as<uint32_t>("4294967295", 4294967295u));
+      expect(reads_as<uint64_t>("18446744073709551615", 18446744073709551615ull));
+   };
+
+   // The signed exponent path scaled inside the narrow unsigned type, truncating the product before
+   // the range check, so an out-of-range magnitude aliased onto an accepted one.
+   "signed exponent overflow"_test = [] {
+      expect(rejects<int8_t>("13e2")); // was 20
+      expect(rejects<int8_t>("3e2")); // was 44
+      expect(rejects<int16_t>("9e4")); // was 24464
+      expect(rejects<int16_t>("7e4")); // was 4464
+      expect(rejects<int32_t>("5e9")); // was 705032704
+      expect(rejects<int32_t>("13e9")); // was 115098112
+      expect(rejects<int8_t>("-13e2") && rejects<int16_t>("-9e4") && rejects<int32_t>("-5e9"));
+
+      // In-range scaling is unchanged, at the limit and either side of zero.
+      expect(reads_as<int8_t>("12e1", int8_t(120)) && reads_as<int8_t>("-12e1", int8_t(-120)));
+      expect(reads_as<int16_t>("3e4", int16_t(30000)) && reads_as<int16_t>("-3e4", int16_t(-30000)));
+      expect(reads_as<int32_t>("2e9", 2000000000) && reads_as<int32_t>("-2e9", -2000000000));
+      expect(reads_as<int64_t>("9e18", 9000000000000000000ll));
+   };
+
+   // Negative zero is zero, and it must be accepted uniformly. Previously the range check subtracted
+   // the sign from the magnitude, which underflowed; the narrow widths only survived because they
+   // promoted to int, so int16_t accepted "-0e0" while int32_t rejected it.
+   "negative zero with exponent"_test = [] {
+      expect(reads_as<int8_t>("-0e0", int8_t(0)) && reads_as<int8_t>("-0e2", int8_t(0)));
+      expect(reads_as<int16_t>("-0e0", int16_t(0)) && reads_as<int16_t>("-0e4", int16_t(0)));
+      expect(reads_as<int32_t>("-0e0", 0) && reads_as<int32_t>("-0e9", 0));
+      expect(reads_as<int64_t>("-0e0", 0ll) && reads_as<int64_t>("-0e18", 0ll));
+      expect(reads_as<int8_t>("-0", int8_t(0)) && reads_as<int32_t>("-0", 0));
+   };
+
+   // Zero stays zero however far it is scaled, so a zero mantissa is in range whatever the exponent.
+   // The width limits reject on the exponent alone, which turned these valid inputs into errors.
+   "zero mantissa with out of range exponent"_test = [] {
+      expect(reads_as<uint8_t>("0e3", uint8_t(0)) && reads_as<uint8_t>("0e19", uint8_t(0)));
+      expect(reads_as<uint16_t>("0e5", uint16_t(0)) && reads_as<uint16_t>("0e19", uint16_t(0)));
+      expect(reads_as<uint32_t>("0e10", 0u) && reads_as<uint32_t>("0e19", 0u));
+      expect(reads_as<uint64_t>("0e20", 0ull) && reads_as<uint64_t>("0e999999", 0ull));
+
+      expect(reads_as<int8_t>("0e3", int8_t(0)) && reads_as<int8_t>("-0e3", int8_t(0)));
+      expect(reads_as<int16_t>("0e5", int16_t(0)) && reads_as<int16_t>("-0e5", int16_t(0)));
+      expect(reads_as<int32_t>("0e10", 0) && reads_as<int32_t>("-0e10", 0));
+      expect(reads_as<int64_t>("0e19", 0ll) && reads_as<int64_t>("-0e19", 0ll));
+      expect(reads_as<int64_t>("0e999999", 0ll) && reads_as<int64_t>("-0e999999", 0ll));
+
+      // A non-zero mantissa with the same exponent is still out of range, and the mantissa still
+      // has to be well formed: JSON forbids a leading zero in the integer part.
+      expect(rejects<uint8_t>("1e19") && rejects<int64_t>("1e19") && rejects<uint64_t>("1e20"));
+      expect(rejects<uint8_t>("00e19") && rejects<int32_t>("-00e19"));
+   };
+};
+
+// ==================== Integer range, checked against decimal text ====================
+// The reference never computes the number in a fixed width: a run of digits is in range when it is not longer than the
+// limit's digits, and not greater than them when it is as long.
+
+[[nodiscard]] bool within(const std::string_view digits, const std::string_view limit)
+{
+   return digits.size() != limit.size() ? digits.size() < limit.size() : digits <= limit;
+}
+
+// The sum of two runs of decimal digits
+[[nodiscard]] std::string decimal_sum(std::string a, const std::string& b)
+{
+   if (a.size() < b.size()) a.insert(0, b.size() - a.size(), '0');
+   int carry = 0;
+   for (size_t i = 0; i < a.size(); ++i) {
+      auto& digit = a[a.size() - 1 - i];
+      const int sum = (digit - '0') + (i < b.size() ? b[b.size() - 1 - i] - '0' : 0) + carry;
+      digit = char('0' + sum % 10);
+      carry = sum / 10;
+   }
+   return carry ? "1" + a : a;
+}
+
+// The digits of the largest magnitude that T holds with this sign
+template <class T>
+[[nodiscard]] std::string magnitude_limit(const bool negative)
+{
+   return std::to_string(uint64_t((std::numeric_limits<T>::max)()) + negative);
+}
+
+// Parses `text`, whose value is `digits` with this sign, with a terminating null and as a buffer that ends at its last
+// character. Both must read the value when T holds it and refuse it otherwise.
+template <class T>
+[[nodiscard]] bool parses_in_range_only(const std::string& text, const std::string& digits, const bool negative)
+{
+   const bool in_range = within(digits, magnitude_limit<T>(negative));
+   T expected{};
+   if (in_range) {
+      const auto magnitude = std::stoull(digits);
+      expected = negative ? T(0 - magnitude) : T(magnitude);
+   }
+
+   auto correct = [&](const bool valid, const T value, const size_t consumed) {
+      return in_range ? valid && value == expected && consumed == text.size() : !valid;
+   };
+
+   T terminated{};
+   const char* c = text.c_str();
+   const bool terminated_valid = glz::atoi(terminated, c);
+
+   const std::vector<char> bytes(text.begin(), text.end());
+   T bounded{};
+   const char* it = bytes.data();
+   const bool bounded_valid = glz::atoi(bounded, it, it + bytes.size());
+
+   if (correct(terminated_valid, terminated, size_t(c - text.c_str())) &&
+       correct(bounded_valid, bounded, size_t(it - bytes.data()))) {
+      return true;
+   }
+   std::cerr << (std::is_signed_v<T> ? "int" : "uint") << sizeof(T) * 8 << "_t: wrong result for " << text << '\n';
+   return false;
+}
+
+template <class T>
+[[nodiscard]] bool parses_in_range_only(const std::string& digits)
+{
+   bool ok = parses_in_range_only<T>(digits, digits, false);
+   if constexpr (std::is_signed_v<T>) {
+      ok = parses_in_range_only<T>("-" + digits, digits, true) && ok;
+   }
+   return ok;
+}
+
+// Every value below `end`
+template <class T>
+[[nodiscard]] bool every_value_below(const uint32_t end)
+{
+   for (uint32_t i = 0; i < end; ++i) {
+      if (!parses_in_range_only<T>(std::to_string(i))) return false;
+   }
+   return true;
+}
+
+// The values at which a check of a wrapped result can go wrong: the ends of every digit count, and the neighbourhood of
+// each multiple of 2^(bits of T), and of a tenth of the range above it, that has as many digits as the largest value.
+template <class T>
+[[nodiscard]] bool boundary_values()
+{
+   bool ok = true;
+   for (size_t count = 1; count <= 40; ++count) {
+      ok = parses_in_range_only<T>(std::string(count, '9')) && ok;
+      ok = parses_in_range_only<T>("1" + std::string(count, '0')) && ok;
+   }
+
+   const uint64_t unsigned_max = (std::numeric_limits<std::make_unsigned_t<T>>::max)();
+   const auto half = std::to_string(unsigned_max / 2);
+   const auto tenth = std::to_string(unsigned_max / 10 - 20);
+   const auto digit_count = std::to_string(unsigned_max).size();
+   // `below` is 10 under a multiple of 2^bits
+   for (std::string below = std::to_string(unsigned_max - 9); below.size() <= digit_count;
+        below = decimal_sum(decimal_sum(below, std::to_string(unsigned_max)), "1")) {
+      for (uint32_t offset = 0; offset < 40; ++offset) {
+         const auto value = decimal_sum(below, std::to_string(offset));
+         ok = parses_in_range_only<T>(value) && ok;
+         ok = parses_in_range_only<T>(decimal_sum(value, tenth)) && ok;
+         ok = parses_in_range_only<T>(decimal_sum(value, half)) && ok;
+      }
+   }
+   // around the signed limits
+   for (uint32_t offset = 0; offset < 40; ++offset) {
+      ok = parses_in_range_only<T>(decimal_sum(std::to_string(unsigned_max / 2 - 20), std::to_string(offset))) && ok;
+   }
+   return ok;
+}
+
+// Evenly spread 10-digit values
+template <class T>
+[[nodiscard]] bool ten_digit_samples()
+{
+   for (uint64_t i = 1'000'000'000; i <= 9'999'999'999; i += 9973) {
+      if (!parses_in_range_only<T>(std::to_string(i))) return false;
+   }
+   return true;
+}
+
+// Mantissas 0 to 1000 with exponents that are in range, out of range, and equal to one in range modulo 256
+template <class T>
+[[nodiscard]] bool exponents()
+{
+   bool ok = true;
+   for (uint32_t mantissa = 0; mantissa <= 1000; ++mantissa) {
+      for (const uint32_t exponent : {0,  1,  2,  3,  4,  5,  6,   7,   8,   9,   10,  11,  12,  13,  14,  15,  16,
+                                      17, 18, 19, 20, 21, 99, 100, 128, 255, 256, 257, 258, 265, 512, 999, 1000}) {
+         const auto mantissa_text = std::to_string(mantissa);
+         const auto digits = mantissa == 0 ? mantissa_text : mantissa_text + std::string(exponent, '0');
+         for (const std::string_view e : {"e", "E", "e+", "e0"}) {
+            const auto text = mantissa_text + std::string(e) + std::to_string(exponent);
+            ok = parses_in_range_only<T>(text, digits, false) && ok;
+            if constexpr (std::is_signed_v<T>) {
+               ok = parses_in_range_only<T>("-" + text, digits, true) && ok;
+            }
+         }
+         if (!ok) return false;
+      }
+   }
+   return ok;
+}
+
+suite integer_range = [] {
+   "every 8-bit value and every wider one of up to 4 digits"_test = [] {
+      expect(every_value_below<uint8_t>(10'000));
+      expect(every_value_below<int8_t>(10'000));
+   };
+
+   "every 16-bit value and every wider one of up to 6 digits"_test = [] {
+      expect(every_value_below<uint16_t>(1'000'000));
+      expect(every_value_below<int16_t>(1'000'000));
+   };
+
+   "boundaries of every width and digit count"_test = [] {
+      expect(boundary_values<uint8_t>());
+      expect(boundary_values<int8_t>());
+      expect(boundary_values<uint16_t>());
+      expect(boundary_values<int16_t>());
+      expect(boundary_values<uint32_t>());
+      expect(boundary_values<int32_t>());
+      expect(boundary_values<uint64_t>());
+      expect(boundary_values<int64_t>());
+   };
+
+   "10-digit samples for 32 bits"_test = [] {
+      expect(ten_digit_samples<uint32_t>());
+      expect(ten_digit_samples<int32_t>());
+   };
+
+   "exponents of every width"_test = [] {
+      expect(exponents<uint8_t>());
+      expect(exponents<int8_t>());
+      expect(exponents<uint16_t>());
+      expect(exponents<int16_t>());
+      expect(exponents<uint32_t>());
+      expect(exponents<int32_t>());
+      expect(exponents<uint64_t>());
+      expect(exponents<int64_t>());
+   };
 };
 
 int main() { return 0; }
