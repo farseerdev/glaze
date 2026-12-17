@@ -812,7 +812,16 @@ namespace glz
       const auto n = size_t(end - it);
       if (n > 0) [[likely]] {
          const auto truncated = n > buffer_length;
-         std::memcpy(data.data(), it, truncated ? buffer_length : n);
+         // Copied eight bytes at a time, which compiles to moves: a compiler merges a single copy of buffer_length
+         // bytes with the copy of n bytes below into one call of memcpy
+         if (n >= buffer_length) [[likely]] {
+            for (size_t i = 0; i < buffer_length; i += 8) {
+               std::memcpy(data.data() + i, it + i, 8);
+            }
+         }
+         else {
+            std::memcpy(data.data(), it, n);
+         }
 
          const auto start = data.data();
          const auto* c = start;
