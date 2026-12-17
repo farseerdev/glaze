@@ -1,9 +1,14 @@
 #include <charconv>
 #include <deque>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <random>
+#include <string>
+#include <string_view>
+#include <type_traits>
 #include <unordered_map>
+#include <vector>
 
 #include "glaze/glaze.hpp"
 #include "glaze/util/itoa.hpp"
@@ -867,6 +872,193 @@ suite overflow_rejection = [] {
       // has to be well formed: JSON forbids a leading zero in the integer part.
       expect(rejects<uint8_t>("1e19") && rejects<int64_t>("1e19") && rejects<uint64_t>("1e20"));
       expect(rejects<uint8_t>("00e19") && rejects<int32_t>("-00e19"));
+   };
+};
+
+// ==================== Integer range, checked against decimal text ====================
+// The reference never computes the number in a fixed width: a run of digits is in range when it is not longer than the
+// limit's digits, and not greater than them when it is as long.
+
+[[nodiscard]] bool within(const std::string_view digits, const std::string_view limit)
+{
+   return digits.size() != limit.size() ? digits.size() < limit.size() : digits <= limit;
+}
+
+// The sum of two runs of decimal digits
+[[nodiscard]] std::string decimal_sum(std::string a, const std::string& b)
+{
+   if (a.size() < b.size()) a.insert(0, b.size() - a.size(), '0');
+   int carry = 0;
+   for (size_t i = 0; i < a.size(); ++i) {
+      auto& digit = a[a.size() - 1 - i];
+      const int sum = (digit - '0') + (i < b.size() ? b[b.size() - 1 - i] - '0' : 0) + carry;
+      digit = char('0' + sum % 10);
+      carry = sum / 10;
+   }
+   return carry ? "1" + a : a;
+}
+
+// The digits of the largest magnitude that T holds with this sign
+template <class T>
+[[nodiscard]] std::string magnitude_limit(const bool negative)
+{
+   return std::to_string(uint64_t((std::numeric_limits<T>::max)()) + negative);
+}
+
+// Parses `text`, whose value is `digits` with this sign, with a terminating null and as a buffer that ends at its last
+// character. Both must read the value when T holds it and refuse it otherwise.
+template <class T>
+[[nodiscard]] bool parses_in_range_only(const std::string& text, const std::string& digits, const bool negative)
+{
+   const bool in_range = within(digits, magnitude_limit<T>(negative));
+   T expected{};
+   if (in_range) {
+      const auto magnitude = std::stoull(digits);
+      expected = negative ? T(0 - magnitude) : T(magnitude);
+   }
+
+   auto correct = [&](const bool valid, const T value, const size_t consumed) {
+      return in_range ? valid && value == expected && consumed == text.size() : !valid;
+   };
+
+   T terminated{};
+   const char* c = text.c_str();
+   const bool terminated_valid = glz::atoi(terminated, c);
+
+   const std::vector<char> bytes(text.begin(), text.end());
+   T bounded{};
+   const char* it = bytes.data();
+   const bool bounded_valid = glz::atoi(bounded, it, it + bytes.size());
+
+   if (correct(terminated_valid, terminated, size_t(c - text.c_str())) &&
+       correct(bounded_valid, bounded, size_t(it - bytes.data()))) {
+      return true;
+   }
+   std::cerr << (std::is_signed_v<T> ? "int" : "uint") << sizeof(T) * 8 << "_t: wrong result for " << text << '\n';
+   return false;
+}
+
+template <class T>
+[[nodiscard]] bool parses_in_range_only(const std::string& digits)
+{
+   bool ok = parses_in_range_only<T>(digits, digits, false);
+   if constexpr (std::is_signed_v<T>) {
+      ok = parses_in_range_only<T>("-" + digits, digits, true) && ok;
+   }
+   return ok;
+}
+
+// Every value below `end`
+template <class T>
+[[nodiscard]] bool every_value_below(const uint32_t end)
+{
+   for (uint32_t i = 0; i < end; ++i) {
+      if (!parses_in_range_only<T>(std::to_string(i))) return false;
+   }
+   return true;
+}
+
+// The values at which a check of a wrapped result can go wrong: the ends of every digit count, and the neighbourhood of
+// each multiple of 2^(bits of T), and of a tenth of the range above it, that has as many digits as the largest value.
+template <class T>
+[[nodiscard]] bool boundary_values()
+{
+   bool ok = true;
+   for (size_t count = 1; count <= 40; ++count) {
+      ok = parses_in_range_only<T>(std::string(count, '9')) && ok;
+      ok = parses_in_range_only<T>("1" + std::string(count, '0')) && ok;
+   }
+
+   const uint64_t unsigned_max = (std::numeric_limits<std::make_unsigned_t<T>>::max)();
+   const auto half = std::to_string(unsigned_max / 2);
+   const auto tenth = std::to_string(unsigned_max / 10 - 20);
+   const auto digit_count = std::to_string(unsigned_max).size();
+   // `below` is 10 under a multiple of 2^bits
+   for (std::string below = std::to_string(unsigned_max - 9); below.size() <= digit_count;
+        below = decimal_sum(decimal_sum(below, std::to_string(unsigned_max)), "1")) {
+      for (uint32_t offset = 0; offset < 40; ++offset) {
+         const auto value = decimal_sum(below, std::to_string(offset));
+         ok = parses_in_range_only<T>(value) && ok;
+         ok = parses_in_range_only<T>(decimal_sum(value, tenth)) && ok;
+         ok = parses_in_range_only<T>(decimal_sum(value, half)) && ok;
+      }
+   }
+   // around the signed limits
+   for (uint32_t offset = 0; offset < 40; ++offset) {
+      ok = parses_in_range_only<T>(decimal_sum(std::to_string(unsigned_max / 2 - 20), std::to_string(offset))) && ok;
+   }
+   return ok;
+}
+
+// Evenly spread 10-digit values
+template <class T>
+[[nodiscard]] bool ten_digit_samples()
+{
+   for (uint64_t i = 1'000'000'000; i <= 9'999'999'999; i += 9973) {
+      if (!parses_in_range_only<T>(std::to_string(i))) return false;
+   }
+   return true;
+}
+
+// Mantissas 0 to 1000 with exponents that are in range, out of range, and equal to one in range modulo 256
+template <class T>
+[[nodiscard]] bool exponents()
+{
+   bool ok = true;
+   for (uint32_t mantissa = 0; mantissa <= 1000; ++mantissa) {
+      for (const uint32_t exponent : {0,  1,  2,  3,  4,  5,  6,   7,   8,   9,   10,  11,  12,  13,  14,  15,  16,
+                                      17, 18, 19, 20, 21, 99, 100, 128, 255, 256, 257, 258, 265, 512, 999, 1000}) {
+         const auto mantissa_text = std::to_string(mantissa);
+         const auto digits = mantissa == 0 ? mantissa_text : mantissa_text + std::string(exponent, '0');
+         for (const std::string_view e : {"e", "E", "e+", "e0"}) {
+            const auto text = mantissa_text + std::string(e) + std::to_string(exponent);
+            ok = parses_in_range_only<T>(text, digits, false) && ok;
+            if constexpr (std::is_signed_v<T>) {
+               ok = parses_in_range_only<T>("-" + text, digits, true) && ok;
+            }
+         }
+         if (!ok) return false;
+      }
+   }
+   return ok;
+}
+
+suite integer_range = [] {
+   "every 8-bit value and every wider one of up to 4 digits"_test = [] {
+      expect(every_value_below<uint8_t>(10'000));
+      expect(every_value_below<int8_t>(10'000));
+   };
+
+   "every 16-bit value and every wider one of up to 6 digits"_test = [] {
+      expect(every_value_below<uint16_t>(1'000'000));
+      expect(every_value_below<int16_t>(1'000'000));
+   };
+
+   "boundaries of every width and digit count"_test = [] {
+      expect(boundary_values<uint8_t>());
+      expect(boundary_values<int8_t>());
+      expect(boundary_values<uint16_t>());
+      expect(boundary_values<int16_t>());
+      expect(boundary_values<uint32_t>());
+      expect(boundary_values<int32_t>());
+      expect(boundary_values<uint64_t>());
+      expect(boundary_values<int64_t>());
+   };
+
+   "10-digit samples for 32 bits"_test = [] {
+      expect(ten_digit_samples<uint32_t>());
+      expect(ten_digit_samples<int32_t>());
+   };
+
+   "exponents of every width"_test = [] {
+      expect(exponents<uint8_t>());
+      expect(exponents<int8_t>());
+      expect(exponents<uint16_t>());
+      expect(exponents<int16_t>());
+      expect(exponents<uint32_t>());
+      expect(exponents<int32_t>());
+      expect(exponents<uint64_t>());
+      expect(exponents<int64_t>());
    };
 };
 
