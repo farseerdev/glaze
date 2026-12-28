@@ -11,6 +11,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "glaze/util/attributes.hpp"
 #include "glaze/core/lazy_streaming_cursor_policy.hpp"
 #include "glaze/json/read.hpp"
 #include "glaze/json/skip.hpp"
@@ -53,6 +54,22 @@ namespace glz
          std::string_view custom_error_message{};
       };
       static_assert(is_context<scalar_parse_context>);
+
+      // Parses one value and leaves `it` at its end: parse<JSON>::op stops there, so nothing
+      // has to look for the value's extent first.
+      // Scalar (number/bool) parsing touches only ctx.error/ctx.depth, so it runs on a
+      // heap-free context (scalar_parse_context) to keep glz::context's two std::string
+      // members off the hottest read path, where some toolchains fail to elide their
+      // otherwise-dead construction. Objects/strings keep the full context.
+      template <auto Opts, class T>
+      GLZ_ALWAYS_INLINE error_code parse_lazy_value(T& value, const char*& it, const char* end)
+      {
+         using ctx_t = std::conditional_t<num_t<T> || bool_t<T> || always_null_t<T>, scalar_parse_context, context>;
+         ctx_t ctx{};
+         parse<JSON>::op<Opts>(value, ctx, it, end);
+         finalize_read_context<Opts>(ctx);
+         return ctx.error;
+      }
 
       // Skip string - returns position after closing quote
       template <auto Opts>
@@ -297,14 +314,38 @@ namespace glz
          }
       }
 
-      // skip_value_lazy for a reader that must not step over a byte no value starts with:
-      // such a byte at `p` sets `ec` to syntax_error and is returned. Only the first byte is
-      // checked; what a value holds is validated where it is read.
+      // Whether what is at `p` can be stepped over: a value can start with the byte, and a
+      // literal is spelled out as far as the buffer goes. (A skip takes a literal for as long as
+      // it should be, and would pass a bracket that follows one that is cut short.)
+      GLZ_ALWAYS_INLINE error_code check_value_start(const char* p, const char* end) noexcept
+      {
+         const auto spelled = [&](const std::string_view literal) {
+            const auto n = (std::min)(literal.size(), static_cast<size_t>(end - p));
+            return std::memcmp(p, literal.data(), n) == 0;
+         };
+         if (p >= end) {
+            return error_code::none;
+         }
+         switch (*p) {
+         case 't':
+            return spelled("true") ? error_code::none : error_code::syntax_error;
+         case 'f':
+            return spelled("false") ? error_code::none : error_code::syntax_error;
+         case 'n':
+            return spelled("null") ? error_code::none : error_code::syntax_error;
+         default:
+            return lazy_value_start(*p) ? error_code::none : error_code::syntax_error;
+         }
+      }
+
+      // skip_value_lazy for a reader that must not step over what is no value: see
+      // check_value_start, whose error goes to `ec` with `p` returned. What a value holds is
+      // validated where it is read.
       template <auto Opts>
       GLZ_ALWAYS_INLINE const char* skip_value_lazy(const char* p, const char* end, error_code& ec) noexcept
       {
-         if (p < end && !lazy_value_start(*p)) [[unlikely]] {
-            ec = error_code::syntax_error;
+         if (const auto start = check_value_start(p, end); bool(start)) [[unlikely]] {
+            ec = start;
             return p;
          }
          return skip_value_lazy<Opts>(p, end);
@@ -643,24 +684,13 @@ namespace glz
          if (!data_) {
             return error_ctx{0, error_code::unexpected_end};
          }
-         // Use parse<JSON>::op which naturally stops at value end
-         // This avoids the need to pre-scan to find the value's extent.
-         // Scalar (number/bool) parsing touches only ctx.error/ctx.depth, so it runs on a
-         // heap-free context (detail::scalar_parse_context) to keep glz::context's two
-         // std::string members off the hottest read path, where some toolchains fail to elide
-         // their otherwise-dead construction. Objects/strings keep the full context.
-         using ctx_t = std::conditional_t<num_t<T> || bool_t<T>, detail::scalar_parse_context, context>;
-         ctx_t ctx{};
          auto it = data_;
-         auto end = json_end();
-         parse<JSON>::op<Opts>(value, ctx, it, end);
-         finalize_read_context<Opts>(ctx);
-         if (bool(ctx.error)) {
-            return error_ctx{static_cast<size_t>(it - data_), ctx.error};
+         if (const auto ec = detail::parse_lazy_value<Opts>(value, it, json_end()); bool(ec)) {
+            return error_ctx{static_cast<size_t>(it - data_), ec};
          }
          // Streaming cursor: the value spans [data_, it). Record it so a
          // subsequent iterator advance over this element can jump instead of
-         // re-scanning. (parse<JSON>::op leaves `it` at the value end.)
+         // re-scanning.
          if constexpr (lazy_streaming_cursor_active(Opts)) {
             // doc_ is null only for detached subviews; lazy_json()-backed views always have doc_.
             if (doc_) [[likely]] {
@@ -873,18 +903,120 @@ namespace glz
 
       lazy_iterator& operator++();
 
-      lazy_iterator operator++(int)
+      /// @brief The value of `it++`: the step, which waits for what the expression does with the element
+      ///
+      /// `(*it++).get<T>()` is read_next<T>(), and `(*it++).read_into(value)` does the same for a
+      /// value that exists. A conversion to a view of the element or to an iterator makes the step
+      /// as well: `lazy_iterator<Opts> before = it++;`. Without any of these the iterator is
+      /// incremented where the step's life ends: at the end of the expression, or, for
+      /// `auto step = it++;`, of that variable's scope, which the iterator has to outlive. The
+      /// step is made once: a second read is unexpected_end.
+      class post_increment
       {
-         auto tmp = *this;
-         ++*this;
-         return tmp;
+         lazy_iterator* it_;
+
+         GLZ_ALWAYS_INLINE lazy_iterator* take() noexcept { return std::exchange(it_, nullptr); }
+
+        public:
+         explicit post_increment(lazy_iterator& it) noexcept : it_(&it) {}
+         post_increment(const post_increment&) = delete;
+         post_increment& operator=(const post_increment&) = delete;
+         // Inlined, so that nothing is left of the step where a read has made it.
+         GLZ_ALWAYS_INLINE ~post_increment()
+         {
+            if (it_) [[unlikely]] {
+               ++*it_;
+            }
+         }
+
+         // The step itself, which cannot be copied: neither `auto element = *it++;` nor a function
+         // that returns `*it++` compiles.
+         [[nodiscard]] post_increment&& operator*() && noexcept GLZ_LIFETIMEBOUND { return std::move(*this); }
+
+         template <class T>
+         [[nodiscard]] GLZ_ALWAYS_INLINE expected<T, error_ctx> get() &&
+         {
+            if (auto* const it = take()) [[likely]] {
+               return it->template read_next<T>();
+            }
+            return unexpected(error_ctx{0, error_code::unexpected_end});
+         }
+         template <class T>
+         [[nodiscard]] GLZ_ALWAYS_INLINE error_ctx read_into(T& value) &&
+         {
+            if (auto* const it = take()) [[likely]] {
+               return it->read_and_step(value);
+            }
+            return error_ctx{0, error_code::unexpected_end};
+         }
+
+         operator lazy_json_view<Opts>() && { return lazy_iterator(std::move(*this)).current_view_; }
+         operator lazy_iterator() &&
+         {
+            auto* const it = take();
+            if (!it) [[unlikely]] {
+               return {};
+            }
+            const auto before = *it;
+            ++*it;
+            return before;
+         }
+      };
+
+      post_increment operator++(int) noexcept GLZ_LIFETIMEBOUND { return post_increment{*this}; }
+
+      /// @brief Read the current element and step to the next one, in one pass
+      ///
+      /// The element is parsed and the step continues where the parse ended. Unlike
+      /// `it->read_into(value); ++it;` nothing is recorded in the document in between, and
+      /// malformed text is an error: see next(). At the end of the container the result is
+      /// unexpected_end.
+      /// @return the element, or the error of the parse or of the step after it; the error's
+      ///         position counts from the start of the element
+      template <class T>
+      [[nodiscard]] GLZ_ALWAYS_INLINE expected<T, error_ctx> read_next()
+      {
+         T value{};
+         if (const auto ec = read_and_step(value)) [[unlikely]] {
+            return unexpected(ec);
+         }
+         return value;
       }
 
+      /// @brief Step to the next element as operator++ does, and report what operator++ passes over
+      ///
+      /// An error is: a step from the end (unexpected_end), an element that no value starts
+      /// with or a literal that is misspelled (syntax_error), an element that neither a comma nor
+      /// the container's end follows (expected_comma), a comma before the container's end
+      /// (syntax_error), a container that ends with the text (unexpected_end), and a next member
+      /// without a key (expected_quote) or a colon (expected_colon). Not checked are the first
+      /// member's key and colon, and what an element that is stepped over holds. The iterator
+      /// is at the end after an error.
+      [[nodiscard]] error_ctx next();
+
       bool operator==(const lazy_iterator& other) const { return at_end_ == other.at_end_; }
-      bool operator!=(const lazy_iterator& other) const { return !(*this == other); }
 
      private:
-      void advance_to_next_element(const char*& pos);
+      template <class T>
+      error_ctx read_and_step(T& value);
+      // At the end the view has no data, so that a read of it is an error and not the last element again.
+      void set_at_end() noexcept
+      {
+         at_end_ = true;
+         current_view_ = lazy_json_view<Opts>{doc_, nullptr};
+         if constexpr (lazy_slim_view_active(Opts)) {
+            iter_key_.key = {};
+         }
+         else {
+            current_view_.meta_.error = error_code::unexpected_end;
+         }
+      }
+      // The error is a member without a key or a colon; the iterator is at the member all the same.
+      error_code advance_to_next_element(const char*& pos);
+      const char* current_element_end();
+      error_code step_from(const char*& pos);
+      error_code step_or_finish(const char*& pos);
+      void finish_at(const char* close);
       void skip_ws(const char*& p) noexcept
       {
          if constexpr (Opts.null_terminated) {
@@ -1403,28 +1535,9 @@ namespace glz
       skip_ws(pos);
 
       // Check for empty container
-      if constexpr (Opts.null_terminated) {
-         if (*pos == close_char_) {
-            at_end_ = true;
-            if constexpr (lazy_streaming_cursor_active(Opts)) {
-               if (doc_) [[likely]] {
-                  doc_->consumed_.set(doc_->json_data(), container_start_, pos + 1);
-               }
-            }
-            return;
-         }
-      }
-      else {
-         if (pos >= json_end_ || *pos == close_char_) {
-            at_end_ = true;
-            if constexpr (lazy_streaming_cursor_active(Opts)) {
-               if (doc_) [[likely]] {
-                  doc_->consumed_.set(doc_->json_data(), container_start_,
-                                      (pos < json_end_) ? pos + 1 : pos);
-               }
-            }
-            return;
-         }
+      if (pos >= json_end_ || *pos == close_char_) {
+         finish_at(pos);
+         return;
       }
 
       // Position at first element and initialize current_view_
@@ -1432,11 +1545,15 @@ namespace glz
    }
 
    template <auto Opts>
-   inline void lazy_iterator<Opts>::advance_to_next_element(const char*& pos)
+   inline error_code lazy_iterator<Opts>::advance_to_next_element(const char*& pos)
    {
+      auto ec = error_code::none;
       std::string_view key{};
       if (is_object_) {
          // Parse key
+         if (pos < json_end_ && *pos != '"') [[unlikely]] {
+            ec = error_code::expected_quote;
+         }
          key = lazy_json_view<Opts>::parse_key(pos, json_end_);
          skip_ws(pos);
 
@@ -1444,6 +1561,9 @@ namespace glz
          if (pos < json_end_ && *pos == ':') {
             ++pos;
             skip_ws(pos);
+         }
+         else if (!bool(ec)) [[unlikely]] {
+            ec = error_code::expected_colon;
          }
       }
       // A value that begins at or past json_end_ is a truncated element; stop iterating instead
@@ -1454,13 +1574,54 @@ namespace glz
       // content further on), so '\0' cannot substitute here. It is also the iterator's only
       // backstop against spinning forever on unclosed null-terminated input.
       if (pos >= json_end_) {
-         at_end_ = true;
-         return;
+         set_at_end();
+         return error_code::unexpected_end;
       }
       // Full layout stores the key on the view; slim layout keeps it on the iterator.
       current_view_ = lazy_json_view<Opts>{doc_, pos, key};
       if constexpr (lazy_slim_view_active(Opts)) {
          iter_key_.key = key;
+      }
+      return ec;
+   }
+
+   // The end of the current element: the extent that a read recorded, or a skip over the value.
+   template <auto Opts>
+   inline const char* lazy_iterator<Opts>::current_element_end()
+   {
+      const char* pos = current_view_.data();
+
+      if constexpr (lazy_streaming_cursor_active(Opts)) {
+         if (doc_) [[likely]] {
+            if (doc_->consumed_.try_jump(doc_->json_data(), pos, pos)) {
+               return pos;
+            }
+         }
+      }
+      // Optimization: if user accessed fields via operator[], parse_pos_ tells us how far we scanned
+      // We can skip from there instead of re-scanning the entire element
+      // Note: check current_view_.is_object(), not is_object_ (which is about the container)
+      if (current_view_.is_object() && current_view_.parse_pos_ && current_view_.parse_pos_ > pos) {
+         // Skip the last accessed value, then scan to end of object
+         pos = current_view_.parse_pos_;
+         pos = detail::skip_value_lazy<Opts>(pos, json_end_);
+         // Skip remaining content until we close this object (depth 1 -> 0)
+         return detail::skip_to_depth_zero<Opts>(pos, json_end_, 1);
+      }
+      // No optimization possible, skip entire value
+      return detail::skip_value_lazy<Opts>(pos, json_end_);
+   }
+
+   // Ends the iteration at the container's closing byte, and records the container's full
+   // extent so a parent iterator advancing over us can jump (self-composing streaming cursor).
+   template <auto Opts>
+   inline void lazy_iterator<Opts>::finish_at(const char* close)
+   {
+      set_at_end();
+      if constexpr (lazy_streaming_cursor_active(Opts)) {
+         if (doc_) [[likely]] {
+            doc_->consumed_.set(doc_->json_data(), container_start_, (close < json_end_) ? close + 1 : close);
+         }
       }
    }
 
@@ -1469,57 +1630,12 @@ namespace glz
    {
       if (at_end_) return *this;
 
-      const char* pos = current_view_.data();
-
-      bool jumped = false;
-      if constexpr (lazy_streaming_cursor_active(Opts)) {
-         if (doc_) [[likely]] {
-            jumped = doc_->consumed_.try_jump(doc_->json_data(), pos, pos);
-         }
-      }
-      if (!jumped) {
-         // Optimization: if user accessed fields via operator[], parse_pos_ tells us how far we scanned
-         // We can skip from there instead of re-scanning the entire element
-         // Note: check current_view_.is_object(), not is_object_ (which is about the container)
-         if (current_view_.is_object() && current_view_.parse_pos_ && current_view_.parse_pos_ > pos) {
-            // Skip the last accessed value, then scan to end of object
-            pos = current_view_.parse_pos_;
-            pos = detail::skip_value_lazy<Opts>(pos, json_end_);
-            // Skip remaining content until we close this object (depth 1 -> 0)
-            pos = detail::skip_to_depth_zero<Opts>(pos, json_end_, 1);
-         }
-         else {
-            // No optimization possible, skip entire value
-            pos = detail::skip_value_lazy<Opts>(pos, json_end_);
-         }
-      }
-
+      const char* pos = current_element_end();
       skip_ws(pos);
 
-      // Check for end — and record this container's full extent so a parent
-      // iterator advancing over us can jump (self-composing streaming cursor).
-      if constexpr (Opts.null_terminated) {
-         if (*pos == close_char_) {
-            at_end_ = true;
-            if constexpr (lazy_streaming_cursor_active(Opts)) {
-               if (doc_) [[likely]] {
-                  doc_->consumed_.set(doc_->json_data(), container_start_, pos + 1);
-               }
-            }
-            return *this;
-         }
-      }
-      else {
-         if (pos >= json_end_ || *pos == close_char_) {
-            at_end_ = true;
-            if constexpr (lazy_streaming_cursor_active(Opts)) {
-               if (doc_) [[likely]] {
-                  doc_->consumed_.set(doc_->json_data(), container_start_,
-                                      (pos < json_end_) ? pos + 1 : pos);
-               }
-            }
-            return *this;
-         }
+      if (pos >= json_end_ || *pos == close_char_) {
+         finish_at(pos);
+         return *this;
       }
 
       // Skip comma
@@ -1532,6 +1648,92 @@ namespace glz
       advance_to_next_element(pos);
 
       return *this;
+   }
+
+   // The checked step from `pos`, the end of the current element. `pos` goes to the next element,
+   // or to where the error is.
+   template <auto Opts>
+   GLZ_ALWAYS_INLINE error_code lazy_iterator<Opts>::step_from(const char*& pos)
+   {
+      skip_ws(pos);
+      // From one element of an array to another only the position changes.
+      if (!is_object_ && pos < json_end_ && *pos == ',') [[likely]] {
+         const char* next = pos + 1;
+         skip_ws(next);
+         if (next < json_end_ && *next != ']') [[likely]] {
+            pos = next;
+            current_view_.data_ = next;
+            current_view_.parse_pos_ = nullptr;
+            return error_code::none;
+         }
+      }
+      return step_or_finish(pos);
+   }
+
+   // step_from for a member of an object, the end of the container, and every error.
+   template <auto Opts>
+   inline error_code lazy_iterator<Opts>::step_or_finish(const char*& pos)
+   {
+      if (pos < json_end_ && *pos == close_char_) {
+         finish_at(pos);
+         return error_code::none;
+      }
+      auto ec = error_code::none;
+      if (pos >= json_end_) {
+         ec = error_code::unexpected_end;
+      }
+      else if (*pos != ',') {
+         ec = error_code::expected_comma;
+      }
+      else {
+         ++pos;
+         skip_ws(pos);
+         ec = (pos < json_end_ && *pos == close_char_) ? error_code::syntax_error : advance_to_next_element(pos);
+      }
+      if (bool(ec)) {
+         set_at_end();
+      }
+      return ec;
+   }
+
+   template <auto Opts>
+   template <class T>
+   GLZ_ALWAYS_INLINE error_ctx lazy_iterator<Opts>::read_and_step(T& value)
+   {
+      if (at_end_) [[unlikely]] {
+         return error_ctx{0, error_code::unexpected_end};
+      }
+      const char* const element = current_view_.data();
+      const char* pos = element;
+      auto ec = detail::parse_lazy_value<Opts>(value, pos, json_end_);
+      if (bool(ec)) [[unlikely]] {
+         set_at_end();
+      }
+      else {
+         ec = step_from(pos);
+      }
+      if (bool(ec)) [[unlikely]] {
+         return error_ctx{static_cast<size_t>(pos - element), ec};
+      }
+      return {};
+   }
+
+   template <auto Opts>
+   inline error_ctx lazy_iterator<Opts>::next()
+   {
+      if (at_end_) [[unlikely]] {
+         return error_ctx{0, error_code::unexpected_end};
+      }
+      if (const auto ec = detail::check_value_start(current_view_.data(), json_end_); bool(ec)) [[unlikely]] {
+         set_at_end();
+         return error_ctx{0, ec};
+      }
+      const char* const element = current_view_.data();
+      const char* pos = current_element_end();
+      if (const auto ec = step_from(pos); bool(ec)) [[unlikely]] {
+         return error_ctx{static_cast<size_t>(pos - element), ec};
+      }
+      return {};
    }
 
    template <auto Opts>

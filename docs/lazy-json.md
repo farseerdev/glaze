@@ -552,6 +552,27 @@ Compile-time `lazy_streaming_cursor_policy != disabled` does **not** imply `doc_
 | Indexed random `read_into` | **Low** — recording cost, no following `++` |
 | `raw_json()` + `read_json()` | **None** — double-pass path ignores the cursor |
 
+### One pass over the elements: `*it++`
+
+Where each element is read once and in order, the iterator can do the read and the step together:
+
+```cpp
+auto cell = row.begin();
+auto id = (*cell++).get<int>();       // expected<int, error_ctx>
+double price{};
+if (auto ec = (*cell++).read_into(price)) { /* ... */ }
+```
+
+The step of `it++` waits for what the expression does with it. A read of `*it++` parses the element and continues where the parse ended, with every cursor policy and with nothing recorded on the document in between. Without a read, the iterator is incremented at the end of the expression.
+
+`*it++` can be read or converted to a view, once: `glz::lazy_json_view<Opts> element = *it++;`. It cannot be copied, so `auto element = *it++;` does not compile. To keep an iterator, name its type too: `glz::lazy_iterator<Opts> before = it++;`. With `auto before = it++;` the variable is the step, which is made where the variable's scope ends.
+
+A read with its step parses as `read_into` does: `(*it++).get<int>()` refuses a number that `int` does not hold, where `(*it).get<int>()` converts it.
+
+The same as calls: `it.read_next<T>()` is `(*it++).get<T>()`, and `it.next()` steps without a read, or after a `read_into`.
+
+Unlike `++it`, `read_next()` and `next()` report malformed text: elements without a comma between them, a comma before the closing bracket, a container that ends with the text, a misspelled literal, a next member without a key or a colon, and a read or a step past the last element. The iterator is at the end after an error. `next()` does not check what an element that it steps over holds, and the first member's key and colon are not checked. Text that ends before the first element looks like an empty container.
+
 ### Tradeoffs
 
 **Pros**
