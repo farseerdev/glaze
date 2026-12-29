@@ -1638,6 +1638,181 @@ suite dynamic_key_custom_tests = [] {
       expect(sum == 21);
    };
 
+   "lazy_iterator read_next reads an element and steps in one pass"_test = [] {
+      const auto check = []<auto Opts>() {
+         std::string buffer = R"([ [1 , 2.5, true,null ,"a]b" ] ,[ 2,-1,false,null,""],[]])";
+         auto result = glz::lazy_json<Opts>(buffer);
+         expect(result.has_value());
+         int rows{};
+         for (auto& row : result->root()) {
+            if (rows == 2) {
+               auto cell = row.begin();
+               expect(cell.template read_next<int>().error() == glz::error_code::unexpected_end);
+               expect(cell.next() == glz::error_code::unexpected_end);
+               ++rows;
+               continue;
+            }
+            auto cell = row.begin();
+            const auto id = cell.template read_next<int>();
+            const auto number = cell.template read_next<double>();
+            const auto flag = cell.template read_next<bool>();
+            expect(cell.template read_next<std::nullptr_t>().has_value());
+            expect(cell != row.end());
+            const auto text = cell.template read_next<std::string>();
+            expect(cell == row.end());
+            expect(id == rows + 1);
+            expect(number == (rows == 0 ? 2.5 : -1.0));
+            expect(flag == (rows == 0));
+            expect(text == (rows == 0 ? "a]b" : ""));
+            ++rows;
+         }
+         expect(rows == 3);
+      };
+      check.template operator()<glz::opts{}>();
+      check.template operator()<kLazyStreamingEnabled>();
+      check.template operator()<kLazyStreamingPacked>();
+      check.template operator()<kLazyEndBoundedCursor>();
+   };
+
+   "lazy_iterator a read of *it++ is also the step"_test = [] {
+      const auto check = []<auto Opts>() {
+         using iterator = glz::lazy_iterator<Opts>;
+         std::string buffer = R"([1, 2.5, "a]b", {"k":[7]}, null, 6, 7, 8])";
+         auto result = glz::lazy_json<Opts>(buffer);
+         expect(result.has_value());
+         auto it = result->root().begin();
+         const auto end = result->root().end();
+         expect((*it++).template get<int>() == 1);
+         double number{};
+         expect(not(*it++).read_into(number));
+         expect(number == 2.5);
+         // A view of the element is kept past the step.
+         const glz::lazy_json_view<Opts> kept = *it++;
+         expect((*it).is_object());
+         expect(kept.template get<std::string>() == "a]b");
+         expect((*it).is_object());
+         const std::array<glz::lazy_json_view<Opts>, 2> both{*it++, *it++};
+         expect(both[0]["k"][0].template get<int>() == 7);
+         expect(both[1].is_null());
+         const iterator before = it++;
+         expect((*before).template get<int>() == 6);
+         {
+            auto step = it++;
+            expect((*std::move(step)).template get<int>() == 7);
+            expect((*std::move(step)).template get<int>().error() == glz::error_code::unexpected_end);
+            expect((*it).template get<int>() == 8);
+         }
+         static_assert(not std::is_copy_constructible_v<decltype(it++)> && not std::is_move_constructible_v<decltype(it++)>);
+         expect(it++ != end);
+         expect(it == end);
+         expect((*it++).template get<int>().error() == glz::error_code::unexpected_end);
+         expect(it == end);
+      };
+      check.template operator()<glz::opts{}>();
+      check.template operator()<kLazyStreamingEnabled>();
+      check.template operator()<kLazyStreamingPacked>();
+      check.template operator()<kLazyEndBoundedCursor>();
+   };
+
+   "lazy_iterator has no element at the end"_test = [] {
+      const auto check = []<auto Opts>() {
+         std::string buffer = "[[1],[],[2 3]]";
+         auto result = glz::lazy_json<Opts>(buffer);
+         expect(result.has_value());
+         auto row = result->root().begin();
+         auto one = (*row).begin();
+         ++one;
+         int value{7};
+         expect((*one).read_into(value) == glz::error_code::unexpected_end);
+         expect(value == 7);
+         expect((*one).template get<int>().error() == glz::error_code::unexpected_end);
+         expect((*one).template get<std::nullptr_t>().error() == glz::error_code::unexpected_end);
+         ++row;
+         auto none = (*row).begin();
+         expect(not(*none).template get<int>().has_value());
+         ++row;
+         auto refused = (*row).begin();
+         expect((*refused++).template get<int>().error() == glz::error_code::expected_comma);
+         expect(not(*refused).template get<int>().has_value());
+      };
+      check.template operator()<glz::opts{}>();
+      check.template operator()<kLazyStreamingEnabled>();
+      check.template operator()<kLazyStreamingPacked>();
+      check.template operator()<kLazyEndBoundedCursor>();
+   };
+
+   "lazy_iterator next steps over an element that was or was not read"_test = [] {
+      const auto check = []<auto Opts>() {
+      std::string buffer = R"([{"a":[1,2],"b":3}, "x,]", null, 4, [5]])";
+      auto result = glz::lazy_json<Opts>(buffer);
+      expect(result.has_value());
+      auto it = result->root().begin();
+      expect((*it)["a"].size() == 2u);
+      expect(not it.next());
+      std::string text{};
+      expect(not(*it).read_into(text));
+      expect(not it.next());
+      expect((*it).is_null());
+      expect(not it.next());
+      expect(not it.next());
+      expect((*it).is_array());
+      expect(not it.next());
+      expect(it == result->root().end());
+      };
+      check.template operator()<glz::opts{}>();
+      check.template operator()<kLazyStreamingEnabled>();
+      check.template operator()<kLazyStreamingPacked>();
+      check.template operator()<kLazyEndBoundedCursor>();
+   };
+
+   "lazy_iterator next and read_next report malformed text"_test = [] {
+      const auto check = []<auto Opts>() {
+      // Steps to the end of the array, without a read of the elements; the first error.
+      const auto stepped = [](std::string text) {
+         auto result = glz::lazy_json<Opts>(text);
+         expect(result.has_value());
+         auto it = result->root().begin();
+         const auto end = result->root().end();
+         while (it != end) {
+            if (const auto ec = it.next(); bool(ec)) {
+               expect(it == end);
+               return ec.ec;
+            }
+         }
+         return glz::error_code::none;
+      };
+      expect(stepped("[1,2]") == glz::error_code::none);
+      expect(stepped("[]") == glz::error_code::none);
+      expect(stepped("[1 2]") == glz::error_code::expected_comma);
+      expect(stepped("[\"a\"\"b\"]") == glz::error_code::expected_comma);
+      expect(stepped("[1,]") == glz::error_code::syntax_error);
+      expect(stepped("[1,,2]") == glz::error_code::syntax_error);
+      expect(stepped("[1,x]") == glz::error_code::syntax_error);
+      expect(stepped("[1") == glz::error_code::unexpected_end);
+      expect(stepped("[1,") == glz::error_code::unexpected_end);
+      expect(stepped("[nul]") == glz::error_code::syntax_error);
+      expect(stepped("[tru,1]") != glz::error_code::none);
+      expect(stepped("[fals]") != glz::error_code::none);
+      expect(stepped("[tru") != glz::error_code::none);
+      expect(stepped("{\"a\":1,\"b\":2}") == glz::error_code::none);
+      expect(stepped("{\"a\":1,\"b\" 2}") == glz::error_code::expected_colon);
+      expect(stepped("{\"a\":1,5}") == glz::error_code::expected_quote);
+
+      std::string text = "[1,2 3]";
+      auto result = glz::lazy_json<Opts>(text);
+      auto it = result->root().begin();
+      expect(it.template read_next<int>() == 1);
+      const auto ec = it.template read_next<int>().error();
+      expect(ec == glz::error_code::expected_comma);
+      expect(ec.count == 2u);
+      expect(it == result->root().end());
+      };
+      check.template operator()<glz::opts{}>();
+      check.template operator()<kLazyStreamingEnabled>();
+      check.template operator()<kLazyStreamingPacked>();
+      check.template operator()<kLazyEndBoundedCursor>();
+   };
+
    "lazy_streaming_cursor_disabled_matches_default"_test = [] {
       std::string buffer = R"({"rows":[{"a":1},{"a":2}]})";
       auto result = glz::lazy_json<kLazyStreamingDisabled>(buffer);
